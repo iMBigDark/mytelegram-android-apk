@@ -1,15 +1,20 @@
-name: Build MyTelegram Android APK
+name: Build Tommy Android APK
 
 on:
   workflow_dispatch:
     inputs:
+      app_name:
+        description: "App display name"
+        required: true
+        default: "Tommy"
+        type: string
       server_ip:
-        description: "MyTelegram server IP address (e.g. 192.168.1.17 for LAN or your public VPS IP)"
+        description: "Default server IP (can also be changed inside the app on the start screen)"
         required: true
         default: "192.168.1.17"
         type: string
       server_port:
-        description: "MyTelegram DC1 port"
+        description: "Default DC1 port (can also be changed inside the app)"
         required: true
         default: "20443"
         type: string
@@ -48,6 +53,9 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
       - name: Free disk space on runner
         run: |
           df -h
@@ -61,10 +69,21 @@ jobs:
           df -h
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ inputs.android_ref }}-${{ hashFiles('scripts/patch_tommy.py') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ inputs.android_ref }}-
+            gradle-${{ runner.os }}-
 
       - name: Install Android SDK, NDK, and CMake
         run: |
@@ -92,9 +111,6 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${ANDROID_CMAKE_VERSION}"
 
-          ls -la "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          ls -la "$ANDROID_HOME/cmake/$ANDROID_CMAKE_VERSION"
-
       - name: Clone loyldg/mytelegram-android with submodules
         env:
           ANDROID_REF: ${{ inputs.android_ref }}
@@ -106,85 +122,17 @@ jobs:
           echo "COMMIT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           git log -1 --oneline
 
-      - name: Patch server IP, port, ABI filter, and Gradle memory
+      - name: Apply Tommy patches (name, runtime server picker, default IP/port)
         env:
+          APP_NAME: ${{ inputs.app_name }}
           SERVER_IP: ${{ inputs.server_ip }}
           SERVER_PORT: ${{ inputs.server_port }}
           TARGET_ABI: ${{ inputs.abi }}
         run: |
-          python3 - <<'PY'
-          import os, pathlib, re
-
-          root = pathlib.Path("Telegram")
-          server_ip = os.environ["SERVER_IP"].strip()
-          server_port = os.environ["SERVER_PORT"].strip()
-          target_abi = os.environ["TARGET_ABI"].strip()
-
-          if not server_ip:
-              raise SystemExit("server_ip must not be empty")
-          if not re.fullmatch(r"[0-9A-Za-z.\-:]+", server_ip):
-              raise SystemExit(f"Invalid server_ip: {server_ip}")
-          if not re.fullmatch(r"\d+", server_port):
-              raise SystemExit(f"Invalid server_port: {server_port}")
-
-          # 1. Replace default MyTelegram server IP (192.168.1.100) across source files
-          changed = []
-          for p in root.rglob("*"):
-              if not p.is_file() or ".git" in p.parts:
-                  continue
-              try:
-                  raw = p.read_bytes()
-              except OSError:
-                  continue
-              if b"192.168.1.100" not in raw:
-                  continue
-              if b"\x00" in raw:
-                  continue
-              text = raw.decode("utf-8", errors="ignore")
-              count = text.count("192.168.1.100")
-              if count:
-                  p.write_text(text.replace("192.168.1.100", server_ip), encoding="utf-8")
-                  changed.append((str(p), count))
-
-          print("Replaced 192.168.1.100 with", server_ip, "in:", changed)
-          if not changed:
-              raise SystemExit("Did not find 192.168.1.100 anywhere in the cloned repo!")
-
-          # 2. Optionally update DC1 port in ConnectionsManager.cpp
-          if server_port != "20443":
-              cm = root / "TMessagesProj/jni/tgnet/ConnectionsManager.cpp"
-              text = cm.read_text(encoding="utf-8")
-              new_text, n1 = re.subn(r'uint32_t\s+port\s*=\s*20443\s*;', f'uint32_t port={server_port};', text)
-              new_text, n2 = re.subn(r'uint32_t\s+port2\s*=\s*20443\s*;', f'uint32_t port2={server_port};', new_text)
-              if n1 == 0:
-                  raise SystemExit("Could not find port=20443 in ConnectionsManager.cpp")
-              cm.write_text(new_text, encoding="utf-8")
-              print(f"Updated port to {server_port} (port={n1}, port2={n2})")
-
-          # 3. Narrow ABI filter for faster/smaller builds when requested
-          if target_abi != "all":
-              app_gradle = root / "TMessagesProj_AppStandalone/build.gradle"
-              text = app_gradle.read_text(encoding="utf-8")
-              new_text, n = re.subn(
-                  r'abiFilters\s+"armeabi-v7a",\s*"arm64-v8a",\s*"x86",\s*"x86_64"',
-                  f'abiFilters "{target_abi}"',
-                  text,
-              )
-              if n == 0:
-                  raise SystemExit("Could not update abiFilters in TMessagesProj_AppStandalone/build.gradle")
-              app_gradle.write_text(new_text, encoding="utf-8")
-              print(f"Set abiFilters to {target_abi} ({n} replacement)")
-
-          # 4. Keep JVM heap safe on 16GB GitHub runners alongside parallel C++ builds
-          gp = root / "gradle.properties"
-          text = gp.read_text(encoding="utf-8")
-          text = text.replace("org.gradle.jvmargs=-Xmx8g", "org.gradle.jvmargs=-Xmx6g")
-          text = text.replace("org.gradle.daemon=true", "org.gradle.daemon=false")
-          gp.write_text(text, encoding="utf-8")
-          PY
-
+          python3 scripts/patch_tommy.py Telegram
           echo "=== Verify patched lines ==="
           grep -n -C 2 "${SERVER_IP}" Telegram/TMessagesProj/jni/tgnet/ConnectionsManager.cpp || true
+          grep -nE 'name="(AppName|AppNameBeta|Page1Title)"' Telegram/TMessagesProj/src/main/res/values/strings.xml
 
       - name: Build Standalone APK
         working-directory: Telegram
@@ -196,19 +144,24 @@ jobs:
 
       - name: Collect APK(s)
         env:
+          APP_NAME: ${{ inputs.app_name }}
           SERVER_IP: ${{ inputs.server_ip }}
           SERVER_PORT: ${{ inputs.server_port }}
           TARGET_ABI: ${{ inputs.abi }}
         run: |
           mkdir -p dist
           SAFE_IP="$(echo "$SERVER_IP" | tr '.:' '-')"
+          SAFE_NAME="$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-*//;s/-*$//')"
+          [ -n "$SAFE_NAME" ] || SAFE_NAME="tommy"
           echo "SAFE_IP=$SAFE_IP" >> "$GITHUB_ENV"
-          find Telegram/TMessagesProj_AppStandalone/build/outputs/apk -type f -name "*.apk" -print
+          echo "SAFE_NAME=$SAFE_NAME" >> "$GITHUB_ENV"
           i=0
           while IFS= read -r apk; do
             i=$((i + 1))
-            base="$(basename "$apk" .apk)"
-            out="dist/mytelegram-${SAFE_IP}-p${SERVER_PORT}-${TARGET_ABI}-${base}-r${{ github.run_number }}.apk"
+            out="dist/${SAFE_NAME}-${TARGET_ABI}-r${{ github.run_number }}.apk"
+            if [ "$i" -gt 1 ]; then
+              out="dist/${SAFE_NAME}-${TARGET_ABI}-${i}-r${{ github.run_number }}.apk"
+            fi
             cp "$apk" "$out"
           done < <(find Telegram/TMessagesProj_AppStandalone/build/outputs/apk -type f -name "*.apk" | sort)
           if [ "$i" -eq 0 ]; then
@@ -220,7 +173,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mytelegram-apk-${{ env.SAFE_IP }}-${{ inputs.abi }}-r${{ github.run_number }}
+          name: ${{ env.SAFE_NAME }}-apk-${{ inputs.abi }}-r${{ github.run_number }}
           path: dist/*.apk
           retention-days: 30
 
@@ -228,21 +181,21 @@ jobs:
         if: ${{ inputs.publish_release }}
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_NAME: ${{ inputs.app_name }}
           SERVER_IP: ${{ inputs.server_ip }}
           SERVER_PORT: ${{ inputs.server_port }}
           TARGET_ABI: ${{ inputs.abi }}
           ANDROID_REF: ${{ inputs.android_ref }}
         run: |
-          TAG="build-${{ github.run_number }}-${{ env.SAFE_IP }}-${TARGET_ABI}"
+          TAG="${{ env.SAFE_NAME }}-build-${{ github.run_number }}-${TARGET_ABI}"
           gh release create "$TAG" dist/*.apk \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "MyTelegram Android (${SERVER_IP}:${SERVER_PORT}, ${TARGET_ABI})" \
+            --title "${APP_NAME} Android (${TARGET_ABI}, build #${{ github.run_number }})" \
             --notes "Built from \`loyldg/mytelegram-android@${ANDROID_REF}\` (\`${{ env.COMMIT_SHA }}\`)
 
-          - **Server:** \`${SERVER_IP}:${SERVER_PORT}\`
+          - **App Name:** \`${APP_NAME}\`
+          - **Default Server:** \`${SERVER_IP}:${SERVER_PORT}\` (changeable anytime from the **Server** button on the first screen!)
           - **ABI:** \`${TARGET_ABI}\`
           - **Package ID:** \`org.telegram.messenger.web\` (installs side-by-side with official Telegram)
-          - **Test login code:** \`22222\` (default MyTelegram server config)
-
-          > Note: Built with the repository's default reproducible-build keystore and MyTelegram's default RSA public key."
+          - **Test login code:** \`22222\` (default MyTelegram server config)"
