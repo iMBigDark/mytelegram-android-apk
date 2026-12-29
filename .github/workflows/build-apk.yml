@@ -235,6 +235,8 @@ jobs:
         run: |
           TAG="build-${{ github.run_number }}-${{ env.SAFE_IP }}-${TARGET_ABI}"
           gh release create "$TAG" dist/*.apk \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --title "MyTelegram Android (${SERVER_IP}:${SERVER_PORT}, ${TARGET_ABI})" \
             --notes "Built from \`loyldg/mytelegram-android@${ANDROID_REF}\` (\`${{ env.COMMIT_SHA }}\`)
 
