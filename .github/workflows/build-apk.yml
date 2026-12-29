@@ -1,0 +1,246 @@
+name: Build MyTelegram Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_ip:
+        description: "MyTelegram server IP address (e.g. 192.168.1.17 for LAN or your public VPS IP)"
+        required: true
+        default: "192.168.1.17"
+        type: string
+      server_port:
+        description: "MyTelegram DC1 port"
+        required: true
+        default: "20443"
+        type: string
+      abi:
+        description: "Target Android CPU ABI (arm64-v8a is fastest and fits modern phones)"
+        required: true
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - all
+      android_ref:
+        description: "Branch/commit of loyldg/mytelegram-android to build"
+        required: true
+        default: "master"
+        type: string
+      publish_release:
+        description: "Publish built APK as a GitHub Release"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  ANDROID_BUILD_TOOLS_VERSION: "36.0.0"
+  ANDROID_PLATFORM_VERSION: "36"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  ANDROID_CMAKE_VERSION: "3.22.1"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/share/boost \
+                      /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android/sdk/ndk/* \
+                      /usr/local/lib/android/sdk/system-images || true
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK, NDK, and CMake
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fL "https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv /tmp/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            rm -f /tmp/cmdline-tools.zip
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-${ANDROID_PLATFORM_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}"
+
+          ls -la "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          ls -la "$ANDROID_HOME/cmake/$ANDROID_CMAKE_VERSION"
+
+      - name: Clone loyldg/mytelegram-android with submodules
+        env:
+          ANDROID_REF: ${{ inputs.android_ref }}
+        run: |
+          git clone --depth 1 --branch "$ANDROID_REF" \
+            --recursive --shallow-submodules \
+            https://github.com/loyldg/mytelegram-android.git Telegram
+          cd Telegram
+          echo "COMMIT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Patch server IP, port, ABI filter, and Gradle memory
+        env:
+          SERVER_IP: ${{ inputs.server_ip }}
+          SERVER_PORT: ${{ inputs.server_port }}
+          TARGET_ABI: ${{ inputs.abi }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          root = pathlib.Path("Telegram")
+          server_ip = os.environ["SERVER_IP"].strip()
+          server_port = os.environ["SERVER_PORT"].strip()
+          target_abi = os.environ["TARGET_ABI"].strip()
+
+          if not server_ip:
+              raise SystemExit("server_ip must not be empty")
+          if not re.fullmatch(r"[0-9A-Za-z.\-:]+", server_ip):
+              raise SystemExit(f"Invalid server_ip: {server_ip}")
+          if not re.fullmatch(r"\d+", server_port):
+              raise SystemExit(f"Invalid server_port: {server_port}")
+
+          # 1. Replace default MyTelegram server IP (192.168.1.100) across source files
+          changed = []
+          for p in root.rglob("*"):
+              if not p.is_file() or ".git" in p.parts:
+                  continue
+              try:
+                  raw = p.read_bytes()
+              except OSError:
+                  continue
+              if b"192.168.1.100" not in raw:
+                  continue
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              count = text.count("192.168.1.100")
+              if count:
+                  p.write_text(text.replace("192.168.1.100", server_ip), encoding="utf-8")
+                  changed.append((str(p), count))
+
+          print("Replaced 192.168.1.100 with", server_ip, "in:", changed)
+          if not changed:
+              raise SystemExit("Did not find 192.168.1.100 anywhere in the cloned repo!")
+
+          # 2. Optionally update DC1 port in ConnectionsManager.cpp
+          if server_port != "20443":
+              cm = root / "TMessagesProj/jni/tgnet/ConnectionsManager.cpp"
+              text = cm.read_text(encoding="utf-8")
+              new_text, n1 = re.subn(r'uint32_t\s+port\s*=\s*20443\s*;', f'uint32_t port={server_port};', text)
+              new_text, n2 = re.subn(r'uint32_t\s+port2\s*=\s*20443\s*;', f'uint32_t port2={server_port};', new_text)
+              if n1 == 0:
+                  raise SystemExit("Could not find port=20443 in ConnectionsManager.cpp")
+              cm.write_text(new_text, encoding="utf-8")
+              print(f"Updated port to {server_port} (port={n1}, port2={n2})")
+
+          # 3. Narrow ABI filter for faster/smaller builds when requested
+          if target_abi != "all":
+              app_gradle = root / "TMessagesProj_AppStandalone/build.gradle"
+              text = app_gradle.read_text(encoding="utf-8")
+              new_text, n = re.subn(
+                  r'abiFilters\s+"armeabi-v7a",\s*"arm64-v8a",\s*"x86",\s*"x86_64"',
+                  f'abiFilters "{target_abi}"',
+                  text,
+              )
+              if n == 0:
+                  raise SystemExit("Could not update abiFilters in TMessagesProj_AppStandalone/build.gradle")
+              app_gradle.write_text(new_text, encoding="utf-8")
+              print(f"Set abiFilters to {target_abi} ({n} replacement)")
+
+          # 4. Keep JVM heap safe on 16GB GitHub runners alongside parallel C++ builds
+          gp = root / "gradle.properties"
+          text = gp.read_text(encoding="utf-8")
+          text = text.replace("org.gradle.jvmargs=-Xmx8g", "org.gradle.jvmargs=-Xmx6g")
+          text = text.replace("org.gradle.daemon=true", "org.gradle.daemon=false")
+          gp.write_text(text, encoding="utf-8")
+          PY
+
+          echo "=== Verify patched lines ==="
+          grep -n -C 2 "${SERVER_IP}" Telegram/TMessagesProj/jni/tgnet/ConnectionsManager.cpp || true
+
+      - name: Build Standalone APK
+        working-directory: Telegram
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone \
+            --no-daemon \
+            --stacktrace
+
+      - name: Collect APK(s)
+        env:
+          SERVER_IP: ${{ inputs.server_ip }}
+          SERVER_PORT: ${{ inputs.server_port }}
+          TARGET_ABI: ${{ inputs.abi }}
+        run: |
+          mkdir -p dist
+          SAFE_IP="$(echo "$SERVER_IP" | tr '.:' '-')"
+          echo "SAFE_IP=$SAFE_IP" >> "$GITHUB_ENV"
+          find Telegram/TMessagesProj_AppStandalone/build/outputs/apk -type f -name "*.apk" -print
+          i=0
+          while IFS= read -r apk; do
+            i=$((i + 1))
+            base="$(basename "$apk" .apk)"
+            out="dist/mytelegram-${SAFE_IP}-p${SERVER_PORT}-${TARGET_ABI}-${base}-r${{ github.run_number }}.apk"
+            cp "$apk" "$out"
+          done < <(find Telegram/TMessagesProj_AppStandalone/build/outputs/apk -type f -name "*.apk" | sort)
+          if [ "$i" -eq 0 ]; then
+            echo "ERROR: No APK files produced!"
+            exit 1
+          fi
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mytelegram-apk-${{ env.SAFE_IP }}-${{ inputs.abi }}-r${{ github.run_number }}
+          path: dist/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_IP: ${{ inputs.server_ip }}
+          SERVER_PORT: ${{ inputs.server_port }}
+          TARGET_ABI: ${{ inputs.abi }}
+          ANDROID_REF: ${{ inputs.android_ref }}
+        run: |
+          TAG="build-${{ github.run_number }}-${{ env.SAFE_IP }}-${TARGET_ABI}"
+          gh release create "$TAG" dist/*.apk \
+            --title "MyTelegram Android (${SERVER_IP}:${SERVER_PORT}, ${TARGET_ABI})" \
+            --notes "Built from \`loyldg/mytelegram-android@${ANDROID_REF}\` (\`${{ env.COMMIT_SHA }}\`)
+
+          - **Server:** \`${SERVER_IP}:${SERVER_PORT}\`
+          - **ABI:** \`${TARGET_ABI}\`
+          - **Package ID:** \`org.telegram.messenger.web\` (installs side-by-side with official Telegram)
+          - **Test login code:** \`22222\` (default MyTelegram server config)
+
+          > Note: Built with the repository's default reproducible-build keystore and MyTelegram's default RSA public key."
